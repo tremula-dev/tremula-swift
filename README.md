@@ -11,6 +11,7 @@ Official Swift 6 client SDK for [Tremula](https://github.com/stephenbelanger/tre
 - **Rich data types & queries** — hierarchical JSON-like trees, filter queries, atomic guarded batches, leases, lists, CBOR Tag 258 sets, sorted sets, streams + consumer groups, Bloom filters, HyperLogLogs, time series + aggregation, bitmaps, and secondary indexes.
 - **Live subscriptions** — `watch`, `streamFollow`, and `liveQuery` exposed as `AsyncSequence` (`TremulaSubscription`) with timeout support and backpressure lag detection.
 - **Topology-aware `TremulaClusterClient`** — automatic `cluster.topology` discovery, FNV-1a 64-bit slot routing, 1,500 ms read-your-writes stickiness, per-slot `write_id` idempotent retries, and parallel multi-slot pipelining.
+- **Identities, gates, and plugins** — requests on behalf of users, methods of objects, and WebAssembly components that are attached while the cluster is in use.
 
 ## Installation
 
@@ -165,13 +166,47 @@ let responses = try await cluster.pipeline([
 ])
 ```
 
+## Users, Gates and Methods
+
+Gates decide on the server who may do what with an object (see `guides/GATES.md` of the server). A client on behalf of a user sends the identity of that user with everything it does, including pipelines, batches and subscriptions:
+
+```swift
+let ada = try client.withIdentity(["user": 17])
+try await ada.get("orders.1") // an error with the code DENIED if that isn't for them
+```
+
+The identity can be any `TremulaValue`, or anything `Encodable` with `withIdentity(encodable:)`, and only the gates know what it means. A request without one is from the application itself, so `withIdentity(nil)` throws. `TremulaClusterClient` has the same. The view uses the connections of its client, can't close them, and replaces an `identity` in the options of a single request.
+
+Objects with a class have methods, which run where the object is:
+
+```swift
+let total = try await client.callMethod("orders.1.add_item", arguments: ["sku": "KB-01"])
+```
+
+Attaching a gate, or another component, to objects on all nodes, while they are in use:
+
+```swift
+let order = try await client.pluginPut(Data(contentsOf: orderWasm))
+// Only counts what it would refuse
+try await client.pluginAttach(pattern: "orders.*", name: "order", component: order, report: true)
+// What it would refuse of what is there already
+print(try await client.gateCheck())
+// An error if there is any of that
+try await client.pluginAttach(pattern: "orders.*", name: "order", report: false)
+try await client.pluginRollBack(pattern: "orders.*", name: "order")
+```
+
+`pluginDetach`, `pluginList` and `pluginPrune` do the rest. Going back is never repeated automatically, because doing it twice would undo it: after an error that leaves the outcome open, look at `pluginList`. The same is true of everything that changes plugins in a pipeline of a `TremulaClusterClient`. All of these go to the same node, but the server may still work on several at a time, so wait for one change before the next.
+
+What the server refuses is a `TremulaError` with a `code`, such as `DENIED`, `REFUSED` or `INVALIDDATA`.
+
 ## Testing
 
 ```bash
 swift test
 ```
 
-Integration tests automatically run against the `tremula` server binary at `TREMULA_BIN` (defaulting to `/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula`) and skip cleanly when the binary is not present.
+Integration tests automatically run against the `tremula` server binary at `TREMULA_BIN` (defaulting to `/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula`) and skip cleanly when the binary is not present. Those for gates and plugins (`GateTests`) only run if `TREMULA_BIN` is set.
 
 ## License
 

@@ -26,6 +26,7 @@ let package = Package(
         .testTarget(
             name: "TremulaTests",
             dependencies: ["Tremula"],
+            exclude: ["Fixtures"],
             swiftSettings: [
                 .swiftLanguageMode(.v6),
             ]

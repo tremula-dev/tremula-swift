@@ -185,6 +185,20 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
         try await connect(seeds: [(host, port)], token: token, tls: tls, writeTimeout: writeTimeout)
     }
 
+    /// This client on behalf of somebody who uses the application, such as `["user": 17]`. What that means is up to the
+    /// gates (see `guides/GATES.md` of the server). It uses the same connections, and can't close them.
+    ///
+    /// Throws if `identity` is null: a request without one is from the application itself, which may do everything
+    /// that its token allows.
+    public func withIdentity(_ identity: TremulaValue) throws -> IdentifiedTremulaClusterClient {
+        IdentifiedTremulaClusterClient(client: self, identity: try Identity(identity))
+    }
+
+    /// Like `withIdentity(_:)`, for anything that can be encoded.
+    public func withIdentity<T: Encodable>(encodable identity: T) throws -> IdentifiedTremulaClusterClient {
+        try withIdentity(TremulaEncoder().encode(identity))
+    }
+
     /// Current cached cluster topology epoch.
     public var epoch: Int64 {
         lock.lock()
@@ -350,7 +364,8 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
                     try await client.call(request)
                 }
             } catch let err as TremulaError {
-                guard err.isRetryable && attempts < TremulaClusterClient.readAttempts && !isClosed else {
+                let isFinal = maybeSent && TremulaCommands.isRollBack(request)
+                guard err.isRetryable, !isFinal, attempts < TremulaClusterClient.readAttempts, !isClosed else {
                     throw err.unlessSent(maybeSent)
                 }
             } catch {
@@ -372,19 +387,29 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
 
         return try await withWriteIds(requests: requests, slots: initialSlots) { identified in
             var maybeSent = false
-            try await repeatUntilDone(maybeSent: &maybeSent) { maybeSent in
-                let cur = self.currentSnapshot()
-                let curSlots = (cur.router == initialSnap.router)
-                    ? initialSlots
-                    : requests.map { self.slotOf($0, router: cur.router) }
-                try await self.runGroups(
-                    snap: cur,
-                    requests: identified,
-                    slots: curSlots,
-                    indices: &remaining,
-                    results: &results,
-                    maybeSent: &maybeSent
-                )
+            // Thrown once the other requests are done.
+            var pluginError: (any Error)?
+            do {
+                try await repeatUntilDone(maybeSent: &maybeSent) { maybeSent in
+                    let cur = self.currentSnapshot()
+                    let curSlots = (cur.router == initialSnap.router)
+                        ? initialSlots
+                        : requests.map { self.slotOf($0, router: cur.router) }
+                    try await self.runGroups(
+                        snap: cur,
+                        requests: identified,
+                        slots: curSlots,
+                        indices: &remaining,
+                        results: &results,
+                        maybeSent: &maybeSent,
+                        pluginError: &pluginError
+                    )
+                }
+            } catch {
+                throw pluginError ?? (error as? FinalError)?.error ?? error
+            }
+            if let pluginError {
+                throw pluginError
             }
             return results
         }
@@ -418,6 +443,11 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
         }
     }
 
+    /// Isn't repeated, although it may be temporary.
+    private struct FinalError: Error {
+        let error: any Error
+    }
+
     /// What became of the requests that one node got.
     private struct GroupOutcome: Sendable {
         let indices: [Int]
@@ -440,13 +470,17 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
     }
 
     /// Throws if something has to be repeated. Only that is left in `indices` then.
+    ///
+    /// Changes of plugins are never repeated once they may have been sent, because one that failed could undo another
+    /// one behind it that didn't. Whatever their answer is, it stays: an error goes to `pluginError`.
     private func runGroups(
         snap: TopologySnapshot,
         requests: [TremulaRequest],
         slots: [Int?],
         indices: inout [Int],
         results: inout [TremulaValue],
-        maybeSent: inout Bool
+        maybeSent: inout Bool,
+        pluginError: inout (any Error)?
     ) async throws {
         let groups = try groupByTarget(snap: snap, requests: requests, slots: slots, indices: indices)
         var outcomes = [GroupOutcome]()
@@ -473,7 +507,10 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
             maybeSent = maybeSent || outcome.maybeSent
             switch outcome.results {
             case .failure(let error):
-                if (error as? TremulaError)?.isRetryable == true {
+                let changesPlugins = outcome.indices.contains { TremulaCommands.changesPlugins(requests[$0]) }
+                if outcome.maybeSent && changesPlugins {
+                    fatal = FinalError(error: error)
+                } else if (error as? TremulaError)?.isRetryable == true {
                     retryable = error
                     failed.append(contentsOf: outcome.indices)
                 } else {
@@ -491,7 +528,9 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
                             markWritten(slot: slot, at: now)
                         }
                     case .failure(let error):
-                        if (error as? TremulaError)?.isRetryable == true {
+                        if TremulaCommands.changesPlugins(requests[index]) {
+                            pluginError = pluginError ?? (error as? TremulaError)?.unlessSent(maybeSent) ?? error
+                        } else if (error as? TremulaError)?.isRetryable == true {
                             retryable = error
                             isRepeated = true
                         } else {
@@ -500,7 +539,7 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
                     }
                 }
                 if isRepeated {
-                    failed.append(contentsOf: outcome.indices)
+                    failed.append(contentsOf: outcome.indices.filter { !TremulaCommands.changesPlugins(requests[$0]) })
                 }
             }
         }
@@ -528,10 +567,16 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
 
         var pinnedTargets = [Int?: ClusterNodeInfo]()
         var groups = [ClusterNodeInfo: [Int]]()
+        // The order of these matters, so one node gets all of them.
+        let pluginTarget = try indices.first { TremulaCommands.isAboutPlugins(requests[$0]) }.map { idx in
+            try selectTarget(snap: snap, request: requests[idx], slot: slots[idx], isWrite: false)
+        }
         for idx in indices {
             let slot = slots[idx]
             let node: ClusterNodeInfo
-            if writtenSlots.contains(slot) {
+            if let pluginTarget, TremulaCommands.isAboutPlugins(requests[idx]) {
+                node = pluginTarget
+            } else if writtenSlots.contains(slot) {
                 if let pinned = pinnedTargets[slot] {
                     node = pinned
                 } else {
