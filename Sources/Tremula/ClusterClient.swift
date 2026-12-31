@@ -206,6 +206,10 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
         return snapshot.nodeList
     }
 
+    private var isClosed: Bool {
+        lock.withLock { _isClosed }
+    }
+
     /// Closes all peer connections and stops background monitoring.
     public func close() async {
         closeSync()
@@ -231,6 +235,9 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
 
     /// Queries cluster nodes and seeds (hedging every 25ms) for the latest `cluster.topology`.
     public func refresh() async throws {
+        if isClosed {
+            throw TremulaError.notSent("Cluster client is closed")
+        }
         let now = monotonicMs()
         let (currentNodes, currentFailed) = lock.withLock {
             (snapshot.nodeList, failedAtMs)
@@ -332,23 +339,24 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
         }
 
         var attempts = 0
+        var maybeSent = false
         while true {
             attempts += 1
             do {
                 let snap = currentSnapshot()
                 let slot = slotOf(request, router: snap.router)
                 let node = try selectTarget(snap: snap, request: request, slot: slot, isWrite: false)
-                return try await sendTo(node) { client in
+                return try await sendTo(node, maybeSent: &maybeSent) { client in
                     try await client.call(request)
                 }
             } catch let err as TremulaError {
-                guard err.isRetryable && attempts < TremulaClusterClient.readAttempts else {
-                    throw err
+                guard err.isRetryable && attempts < TremulaClusterClient.readAttempts && !isClosed else {
+                    throw err.unlessSent(maybeSent)
                 }
             } catch {
                 throw error
             }
-            await tryElsewhere(attempts: attempts)
+            try await tryElsewhere(attempts: attempts)
         }
     }
 
@@ -363,22 +371,20 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
         var remaining = Array(0..<requests.count)
 
         return try await withWriteIds(requests: requests, slots: initialSlots) { identified in
-            try await repeatUntilDone {
+            var maybeSent = false
+            try await repeatUntilDone(maybeSent: &maybeSent) { maybeSent in
                 let cur = self.currentSnapshot()
                 let curSlots = (cur.router == initialSnap.router)
                     ? initialSlots
                     : requests.map { self.slotOf($0, router: cur.router) }
-                let (failedIndices, retryableError) = try await self.runGroups(
+                try await self.runGroups(
                     snap: cur,
                     requests: identified,
                     slots: curSlots,
-                    indices: remaining,
-                    results: &results
+                    indices: &remaining,
+                    results: &results,
+                    maybeSent: &maybeSent
                 )
-                remaining = failedIndices
-                if let retryableError {
-                    throw retryableError
-                }
             }
             return results
         }
@@ -393,13 +399,14 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
         return try await withWriteIds(requests: [request], slots: [initialSlot]) { identified in
             let identifiedReq = identified[0]
             var result: TremulaValue = .null
-            try await repeatUntilDone {
+            var maybeSent = false
+            try await repeatUntilDone(maybeSent: &maybeSent) { maybeSent in
                 let cur = self.currentSnapshot()
                 let curSlot = (cur.router == initialSnap.router)
                     ? initialSlot
                     : self.slotOf(request, router: cur.router)
                 let node = try self.selectTarget(snap: cur, request: request, slot: curSlot, isWrite: true)
-                let value = try await self.sendTo(node) { client in
+                let value = try await self.sendTo(node, maybeSent: &maybeSent) { client in
                     try await client.call(identifiedReq)
                 }
                 if let curSlot {
@@ -411,81 +418,99 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
         }
     }
 
+    /// What became of the requests that one node got.
+    private struct GroupOutcome: Sendable {
+        let indices: [Int]
+        /// Fails as a whole if there is no answer to any of them.
+        let results: Result<[Result<TremulaValue, any Error>], any Error>
+        let maybeSent: Bool
+    }
+
+    private func runGroup(_ node: ClusterNodeInfo, indices: [Int], requests: [TremulaRequest]) async -> GroupOutcome {
+        let batch = indices.map { requests[$0] }
+        var maybeSent = false
+        do {
+            let results = try await sendTo(node, maybeSent: &maybeSent) { client in
+                try await client.pipelineEach(batch)
+            }
+            return GroupOutcome(indices: indices, results: .success(results), maybeSent: maybeSent)
+        } catch {
+            return GroupOutcome(indices: indices, results: .failure(error), maybeSent: maybeSent)
+        }
+    }
+
+    /// Throws if something has to be repeated. Only that is left in `indices` then.
     private func runGroups(
         snap: TopologySnapshot,
         requests: [TremulaRequest],
         slots: [Int?],
-        indices: [Int],
-        results: inout [TremulaValue]
-    ) async throws -> (failed: [Int], retryable: Error?) {
+        indices: inout [Int],
+        results: inout [TremulaValue],
+        maybeSent: inout Bool
+    ) async throws {
         let groups = try groupByTarget(snap: snap, requests: requests, slots: slots, indices: indices)
-        var failed = [Int]()
-        var retryable: Error?
-        var fatal: Error?
-        var succeededIndices = [Int]()
-
-        if groups.count == 1, let (singleNode, singleIndices) = groups.first {
-            let batch = singleIndices.map { requests[$0] }
-            do {
-                let groupResults = try await sendTo(singleNode) { client in
-                    try await client.pipeline(batch)
-                }
-                for (offset, originalIdx) in singleIndices.enumerated() {
-                    results[originalIdx] = groupResults[offset]
-                }
-                succeededIndices.append(contentsOf: singleIndices)
-            } catch let err as TremulaError where err.isRetryable {
-                retryable = err
-                failed.append(contentsOf: singleIndices)
-            } catch {
-                fatal = error
-            }
+        var outcomes = [GroupOutcome]()
+        if groups.count == 1, let (node, groupIndices) = groups.first {
+            outcomes.append(await runGroup(node, indices: groupIndices, requests: requests))
         } else {
-            await withTaskGroup(of: ([Int], Result<[TremulaValue], Error>).self) { group in
+            await withTaskGroup(of: GroupOutcome.self) { group in
                 for (node, groupIndices) in groups {
-                    let batch = groupIndices.map { requests[$0] }
                     group.addTask {
-                        do {
-                            let res = try await self.sendTo(node) { client in
-                                try await client.pipeline(batch)
-                            }
-                            return (groupIndices, .success(res))
-                        } catch {
-                            return (groupIndices, .failure(error))
-                        }
+                        await self.runGroup(node, indices: groupIndices, requests: requests)
                     }
                 }
-
-                for await (groupIndices, outcome) in group {
-                    switch outcome {
-                    case .success(let groupResults):
-                        for (offset, originalIdx) in groupIndices.enumerated() {
-                            results[originalIdx] = groupResults[offset]
-                        }
-                        succeededIndices.append(contentsOf: groupIndices)
-                    case .failure(let err):
-                        if let te = err as? TremulaError, te.isRetryable {
-                            retryable = te
-                            failed.append(contentsOf: groupIndices)
-                        } else {
-                            fatal = err
-                        }
-                    }
+                for await outcome in group {
+                    outcomes.append(outcome)
                 }
             }
         }
 
+        var failed = [Int]()
+        var retryable: (any Error)?
+        var fatal: (any Error)?
         let now = monotonicMs()
-        for idx in succeededIndices {
-            if TremulaCommands.isWrite(requests[idx]), let slot = slots[idx] {
-                markWritten(slot: slot, at: now)
+        for outcome in outcomes {
+            maybeSent = maybeSent || outcome.maybeSent
+            switch outcome.results {
+            case .failure(let error):
+                if (error as? TremulaError)?.isRetryable == true {
+                    retryable = error
+                    failed.append(contentsOf: outcome.indices)
+                } else {
+                    fatal = error
+                }
+            case .success(let groupResults):
+                // Each error is judged by itself. If one is temporary, the whole group is repeated, because that
+                // keeps the order.
+                var isRepeated = false
+                for (index, result) in zip(outcome.indices, groupResults) {
+                    switch result {
+                    case .success(let value):
+                        results[index] = value
+                        if TremulaCommands.isWrite(requests[index]), let slot = slots[index] {
+                            markWritten(slot: slot, at: now)
+                        }
+                    case .failure(let error):
+                        if (error as? TremulaError)?.isRetryable == true {
+                            retryable = error
+                            isRepeated = true
+                        } else {
+                            fatal = fatal ?? error
+                        }
+                    }
+                }
+                if isRepeated {
+                    failed.append(contentsOf: outcome.indices)
+                }
             }
         }
         if let fatal {
             throw fatal
         }
-        failed.sort()
-        return (failed, retryable)
+        if let retryable {
+            indices = failed.sorted()
+            throw retryable
+        }
     }
 
     private func groupByTarget(
@@ -522,7 +547,11 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
         return groups
     }
 
-    private func repeatUntilDone(_ body: () async throws -> Void) async throws {
+    /// `body` says whether something may have arrived, now or in an earlier attempt.
+    private func repeatUntilDone(
+        maybeSent: inout Bool,
+        _ body: (inout Bool) async throws -> Void
+    ) async throws {
         let deadlineMs: Int64?
         if let writeTimeout {
             let comps = writeTimeout.components
@@ -536,30 +565,30 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
         while true {
             attempts += 1
             do {
-                try await body()
+                try await body(&maybeSent)
                 return
             } catch let err as TremulaError {
-                let closed = lock.withLock { _isClosed }
-                if !err.isRetryable || closed {
-                    throw err
+                if !err.isRetryable || isClosed {
+                    throw err.unlessSent(maybeSent)
                 }
                 if let deadlineMs, monotonicMs() > deadlineMs {
-                    throw err
+                    throw err.unlessSent(maybeSent)
                 }
             } catch {
                 throw error
             }
-            await tryElsewhere(attempts: attempts)
+            try await tryElsewhere(attempts: attempts)
         }
     }
 
-    private func tryElsewhere(attempts: Int) async {
+    private func tryElsewhere(attempts: Int) async throws {
         if attempts > 1 {
             let cap = min(250, 5 << min(attempts, 6))
             let delayMs = Int.random(in: 1...cap)
-            try? await Task.sleep(for: .milliseconds(delayMs))
+            try await Task.sleep(for: .milliseconds(delayMs))
         }
         await refreshTogether()
+        try Task.checkCancellation()
     }
 
     private func withWriteIds<T>(
@@ -717,13 +746,27 @@ public final class TremulaClusterClient: TremulaOperations, @unchecked Sendable 
 
     // MARK: - In-Flight Tracking & Background Watcher
 
-    private func sendTo<T>(_ node: ClusterNodeInfo, _ body: (TremulaClient) async throws -> T) async throws -> T {
+    /// Sets `maybeSent` unless it is certain that nothing has arrived.
+    private func sendTo<T>(
+        _ node: ClusterNodeInfo,
+        maybeSent: inout Bool,
+        _ body: (TremulaClient) async throws -> T
+    ) async throws -> T {
         let token = beginInFlight()
         defer { endInFlight(token) }
 
         do {
             let client = try await peerPool.get(node)
-            return try await body(client)
+            do {
+                let result = try await body(client)
+                maybeSent = true
+                return result
+            } catch TremulaError.notSent(let reason) {
+                throw TremulaError.notSent(reason)
+            } catch {
+                maybeSent = true
+                throw error
+            }
         } catch let err as TremulaError {
             if case .io = err {
                 recordFailure(node.id)
@@ -882,6 +925,7 @@ private final class PeerPool: @unchecked Sendable {
     private let tls: TLSConfiguration
     private let lock = NSLock()
     private var peers: [String: PeerEntry] = [:]
+    private var isClosed = false
 
     init(token: String?, tls: TLSConfiguration) {
         self.token = token
@@ -894,7 +938,10 @@ private final class PeerPool: @unchecked Sendable {
             case wait(PeerEntry, Task<TremulaClient, Error>)
         }
 
-        let lookup: Lookup = lock.withLock {
+        let lookup: Lookup = try lock.withLock {
+            if isClosed {
+                throw TremulaError.notSent("Cluster client is closed")
+            }
             let entry = peers[node.id] ?? {
                 let e = PeerEntry()
                 peers[node.id] = e
@@ -937,12 +984,13 @@ private final class PeerPool: @unchecked Sendable {
         do {
             let client = try await task.value
             let keep: Bool = lock.withLock {
-                let matches = (peers[node.id] === entry && entry.connectTask == task)
-                if matches {
+                guard peers[node.id] === entry else { return false }
+                if entry.connectTask == task {
                     entry.client = client
                     entry.connectTask = nil
                 }
-                return matches
+                // Somebody else who waited for this connection may have been faster.
+                return entry.client === client
             }
             if !keep {
                 await client.close()
@@ -986,6 +1034,7 @@ private final class PeerPool: @unchecked Sendable {
 
     func closeAll() {
         lock.lock()
+        isClosed = true
         let allIds = Array(peers.keys)
         lock.unlock()
         for id in allIds {

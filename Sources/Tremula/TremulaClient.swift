@@ -59,7 +59,7 @@ public final class TremulaClient: TremulaOperations, @unchecked Sendable {
     private var _isClosed: Bool = false
     private var closeReason: String?
 
-    private init(transport: TremulaTransport) {
+    init(transport: TremulaTransport) {
         self.transport = transport
         let thread = Thread { [weak self] in
             self?.readerLoop()
@@ -226,11 +226,37 @@ public final class TremulaClient: TremulaOperations, @unchecked Sendable {
         while offset < requests.count {
             let count = min(TremulaClient.maxPipelineBatch, requests.count - offset)
             let slice = Array(requests[offset..<(offset + count)])
-            let frames = try await runPipelineBatch(slice)
+            let frames: [Frame]
+            do {
+                frames = try await runPipelineBatch(slice)
+            } catch let error as TremulaError {
+                throw error.unlessSent(offset > 0)
+            }
             for frame in frames {
                 results.append(try unwrapFrame(frame))
             }
             offset += count
+        }
+        return results
+    }
+
+    /// Like `pipeline`, with the outcome of each request. Throws only if there is no answer to any of them.
+    func pipelineEach(_ requests: [TremulaRequest]) async throws -> [Result<TremulaValue, any Error>] {
+        var results = [Result<TremulaValue, any Error>]()
+        results.reserveCapacity(requests.count)
+        while results.count < requests.count {
+            let rest = requests[results.count...]
+            do {
+                let frames = try await runPipelineBatch(Array(rest.prefix(TremulaClient.maxPipelineBatch)))
+                for frame in frames {
+                    results.append(Result { try unwrapFrame(frame) })
+                }
+            } catch {
+                if results.isEmpty { throw error }
+                for _ in rest {
+                    results.append(.failure(error))
+                }
+            }
         }
         return results
     }
@@ -343,6 +369,11 @@ public final class TremulaClient: TremulaOperations, @unchecked Sendable {
             let ack = try unwrapFrame(frame)
             subscription.acknowledge(ack)
             return subscription
+        } catch is CancellationError {
+            // The server has it anyway. Its id stays taken until it's gone there, too.
+            Task { _ = try? await self.unsubscribe(subscription) }
+            subscription.finish()
+            throw CancellationError()
         } catch {
             stateLock.withLock {
                 if subscriptions[id] === subscription {
