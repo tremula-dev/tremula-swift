@@ -83,6 +83,14 @@ public enum TremulaError: Error, Sendable, Equatable, CustomStringConvertible {
         }
     }
 
+    /// The same, except that it doesn't claim that nothing was sent if something may have been.
+    func unlessSent(_ maybeSent: Bool) -> TremulaError {
+        if maybeSent, case .notSent(let reason) = self {
+            return .io(reason)
+        }
+        return self
+    }
+
     public var description: String {
         if let code {
             return "\(code): \(detail)"
