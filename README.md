@@ -1,6 +1,6 @@
 # tremula-swift
 
-Official Swift 6 client SDK for [Tremula](https://github.com/stephenbelanger/tremula) — featuring zero third-party dependencies, full async/await multiplexing, restricted RFC 8949 CBOR framing, live push subscriptions (`AsyncSequence`), and topology-aware cluster routing with idempotent write retries.
+Official Swift 6 client SDK for [Tremula](https://github.com/tremula-dev/tremula) — featuring zero third-party dependencies, full async/await multiplexing, restricted RFC 8949 CBOR framing, live push subscriptions (`AsyncSequence`), and topology-aware cluster routing with idempotent write retries.
 
 ## Features
 
@@ -19,7 +19,7 @@ Add `tremula-swift` to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/stephenbelanger/tremula-swift.git", from: "0.1.0"),
+    .package(url: "https://github.com/tremula-dev/tremula-swift.git", from: "0.1.0"),
 ],
 targets: [
     .target(
@@ -206,7 +206,7 @@ What the server refuses is a `TremulaError` with a `code`, such as `DENIED`, `RE
 swift test
 ```
 
-Integration tests automatically run against the `tremula` server binary at `TREMULA_BIN` (defaulting to `/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula`) and skip cleanly when the binary is not present. Those for gates and plugins (`GateTests`) only run if `TREMULA_BIN` is set.
+Integration tests automatically run against the `tremula` server binary at `TREMULA_BIN` (defaulting to `../tremula/bin/tremula`) and skip cleanly when the binary is not present. Those for gates and plugins (`GateTests`) only run if `TREMULA_BIN` is set.
 
 ## License
 
