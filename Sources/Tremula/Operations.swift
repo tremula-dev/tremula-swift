@@ -819,7 +819,7 @@ public extension TremulaOperations {
     }
 
     /// Attaches a component to the objects at `pattern`, or replaces the one with the same pattern and name. What isn't
-    /// given stays as it is.
+    /// given stays as it is, also with a new component. An empty text for `settings` removes them.
     ///
     /// Returns once all nodes use it, which can take a minute and more. If it is a gate, everything that is there already
     /// is checked first. If any of that is refused, this throws an error with the code `INVALIDDATA` and changes nothing,
