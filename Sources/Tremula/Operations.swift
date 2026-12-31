@@ -1,6 +1,7 @@
 import Foundation
 
-/// Common high-level Tremula operation surface shared by `TremulaClient` and `TremulaClusterClient`.
+/// Common high-level Tremula operation surface shared by `TremulaClient`, `TremulaClusterClient`, and what their
+/// `withIdentity` returns.
 public protocol TremulaOperations: Sendable {
     func call(_ request: TremulaRequest) async throws -> TremulaValue
     func pipeline(_ requests: [TremulaRequest]) async throws -> [TremulaValue]
@@ -22,14 +23,9 @@ public extension TremulaOperations {
         try await call("ping", value: message.map { .string($0) })
     }
 
-    func hello(token: String? = nil) async throws -> [String: TremulaValue] {
-        let opts: [String: TremulaValue]? = token.map { ["token": .string($0)] }
-        return try expectMap(await call("hello", opts: opts), op: "hello")
-    }
-
-    @discardableResult
-    func auth(_ token: String) async throws -> [String: TremulaValue] {
-        try expectMap(await call("auth", value: .string(token)), op: "auth")
+    /// Asks a node about itself.
+    func hello() async throws -> [String: TremulaValue] {
+        try expectMap(await call("hello"), op: "hello")
     }
 
     func info() async throws -> [String: TremulaValue] {
@@ -45,8 +41,8 @@ public extension TremulaOperations {
     }
 
     @discardableResult
-    func flush() async throws -> Bool {
-        try expectBool(await call("flush"), op: "flush")
+    func flush(consistency: String? = nil) async throws -> Bool {
+        try expectBool(await call("flush", opts: Self.buildOpts(consistency: consistency)), op: "flush")
     }
 
     @discardableResult
@@ -784,13 +780,110 @@ public extension TremulaOperations {
     func indexQuery(
         name: String,
         value: TremulaValue,
-        includeValues: Bool = false
+        includeValues: Bool = false,
+        consistency: String? = nil
     ) async throws -> TremulaValue {
-        var opts: [String: TremulaValue] = ["name": .string(name)]
+        var opts: [String: TremulaValue] = Self.buildOpts(consistency: consistency) ?? [:]
+        opts["name"] = .string(name)
         if includeValues {
             opts["include_values"] = .bool(true)
         }
         return try await call("index.query", value: value, opts: opts)
+    }
+
+    // MARK: - Methods, Gates and Plugins
+
+    /// Calls the method of an object: `orders.1.pay` calls `pay` of the object at `orders.1`. What it changes is
+    /// written as a whole, or not at all if it throws. It can't be in a `batch`.
+    @discardableResult
+    func callMethod(
+        _ path: String,
+        arguments: [String: TremulaValue]? = nil,
+        consistency: String? = nil
+    ) async throws -> TremulaValue {
+        let value: TremulaValue? = arguments.map { .map($0) }
+        return try await call("call", path: path, value: value, opts: Self.buildOpts(consistency: consistency))
+    }
+
+    /// Asks the gates about everything that is there already, at `path` or below, and returns how much of that they
+    /// refuse, with some examples.
+    func gateCheck(_ path: String = ".", examples: Int64 = 20) async throws -> [String: TremulaValue] {
+        try expectMap(await call("gate.check", path: path, opts: ["examples": .int(examples)]), op: "gate.check")
+    }
+
+    /// Stores a WebAssembly component, or settings for one, and returns the hash that `pluginAttach` takes.
+    @discardableResult
+    func pluginPut(_ bytes: Data) async throws -> String {
+        let stored = try await call("plugin.put", value: .bytes(bytes))
+        return try expectString(stored["digest"] ?? .null, op: "plugin.put")
+    }
+
+    /// Attaches a component to the objects at `pattern`, or replaces the one with the same pattern and name. What isn't
+    /// given stays as it is.
+    ///
+    /// Returns once all nodes use it, which can take a minute and more. If it is a gate, everything that is there already
+    /// is checked first. If any of that is refused, this throws an error with the code `INVALIDDATA` and changes nothing,
+    /// unless `force` is set.
+    ///
+    /// - Parameters:
+    ///   - component: The hash of a component from `pluginPut`.
+    ///   - settings: The hash of its settings from `pluginPut`.
+    ///   - report: Whether a gate only counts what it would refuse.
+    ///   - instructions: How many instructions a call may take.
+    ///   - isolated: Whether each call gets an instance of its own.
+    ///   - force: Whether to go on although a gate refuses something that is there already.
+    @discardableResult
+    func pluginAttach(
+        pattern: String,
+        name: String,
+        component: String? = nil,
+        settings: String? = nil,
+        report: Bool? = nil,
+        instructions: Int64? = nil,
+        isolated: Bool? = nil,
+        force: Bool? = nil
+    ) async throws -> [String: TremulaValue] {
+        var opts: [String: TremulaValue] = ["pattern": .string(pattern), "name": .string(name)]
+        if let component { opts["component"] = .string(component) }
+        if let settings { opts["settings"] = .string(settings) }
+        if let report { opts["mode"] = .string(report ? "report" : "enforce") }
+        if let instructions { opts["instructions"] = .int(instructions) }
+        if let isolated { opts["isolated"] = .bool(isolated) }
+        if let force { opts["force"] = .bool(force) }
+        return try expectMap(await call("plugin.attach", opts: opts), op: "plugin.attach")
+    }
+
+    /// Goes back to what there was before the last `pluginAttach`. Doing that twice undoes it, so it is never repeated
+    /// automatically: if it fails without an answer, `pluginList` says what is attached now.
+    @discardableResult
+    func pluginRollBack(
+        pattern: String,
+        name: String,
+        force: Bool? = nil
+    ) async throws -> [String: TremulaValue] {
+        var opts: [String: TremulaValue] = ["pattern": .string(pattern), "name": .string(name)]
+        opts["former"] = .bool(true)
+        if let force { opts["force"] = .bool(force) }
+        return try expectMap(await call("plugin.attach", opts: opts), op: "plugin.attach")
+    }
+
+    @discardableResult
+    func pluginDetach(pattern: String, name: String) async throws -> [String: TremulaValue] {
+        let opts: [String: TremulaValue] = ["pattern": .string(pattern), "name": .string(name)]
+        return try expectMap(await call("plugin.detach", opts: opts), op: "plugin.detach")
+    }
+
+    /// What is attached, and which nodes can use it.
+    func pluginList() async throws -> [String: TremulaValue] {
+        try expectMap(await call("plugin.list"), op: "plugin.list")
+    }
+
+    /// Deletes components and settings that aren't attached, and weren't until the last change. Returns their hashes.
+    @discardableResult
+    func pluginPrune() async throws -> [String] {
+        let pruned = try await call("plugin.prune")
+        let deleted = try expectArray(pruned["deleted"] ?? .null, op: "plugin.prune")
+        return try deleted.map { try expectString($0, op: "plugin.prune") }
     }
 
     // MARK: - Shared Helpers

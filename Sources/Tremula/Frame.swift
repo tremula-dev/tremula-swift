@@ -257,7 +257,8 @@ public struct TremulaRequest: Sendable, Equatable {
                 throw TremulaError.protocolError("Request path must be text, bytes, or null")
             }
         }
-        let val: TremulaValue? = elements.count > 2 && !elements[2].isNull ? elements[2] : nil
+        // A plain `nil` would be `.null` here.
+        let val = elements.count > 2 && !elements[2].isNull ? elements[2] : TremulaValue?.none
         var opts: [String: TremulaValue]?
         if elements.count > 3 && !elements[3].isNull {
             guard case .map(let m) = elements[3] else {

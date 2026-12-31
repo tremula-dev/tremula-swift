@@ -94,10 +94,26 @@ public enum TremulaCommands {
         "hll.add", "hll.merge",
         "ts.add",
         "bit.set", "bit.op",
+        "call",
     ]
 
     public static func isWrite(_ request: TremulaRequest) -> Bool {
         writeOperations.contains(request.op)
+    }
+
+    static func isAboutPlugins(_ request: TremulaRequest) -> Bool {
+        request.op.hasPrefix("plugin.")
+    }
+
+    static func changesPlugins(_ request: TremulaRequest) -> Bool {
+        ["plugin.attach", "plugin.detach", "plugin.prune"].contains(request.op)
+    }
+
+    /// Whether this goes back to the former version of a plugin. Doing that twice leads to the version that somebody
+    /// wanted to get rid of.
+    static func isRollBack(_ request: TremulaRequest) -> Bool {
+        guard request.op == "plugin.attach", let former = request.opts?["former"] else { return false }
+        return !former.isNull && former.boolValue != false
     }
 
     /// Extracts all text paths touched by a request (including `sources` and `batch` guards/ops).

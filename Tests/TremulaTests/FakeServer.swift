@@ -86,39 +86,49 @@ final class FakeServer: @unchecked Sendable {
         return .map(["code": .string(code), "message": message])
     }
 
-    /// A cluster of one node.
-    static func topology(port: Int) -> TremulaValue {
-        let node: [String: TremulaValue] = ["name": "n0", "host": "127.0.0.1", "port": .int(Int64(port))]
-        let slot: [String: TremulaValue] = ["primary": "n0", "in_sync": .array([])]
+    /// Every `n`th slot belongs to the `n`th node.
+    static func topology(ports: [Int]) -> TremulaValue {
+        var nodes = [String: TremulaValue]()
+        for port in ports {
+            let node: [String: TremulaValue] = ["name": "node", "host": "127.0.0.1", "port": .int(Int64(port))]
+            nodes["n\(port)"] = .map(node)
+        }
+        var slots = [TremulaValue]()
+        for index in 0..<16 {
+            let primary = "n\(ports[index % ports.count])"
+            slots.append(.map(["primary": .string(primary), "in_sync": .array([])]))
+        }
         var topology: [String: TremulaValue] = ["epoch": 1, "slot_count": 16, "default_depth": 1]
         topology["rules"] = .map([:])
-        topology["nodes"] = .map(["n0": .map(node)])
-        topology["slots"] = .array(Array(repeating: .map(slot), count: 16))
+        topology["nodes"] = .map(nodes)
+        topology["slots"] = .array(slots)
         return .map(topology)
     }
 }
 
-/// A server that is a cluster of one node, and a client that knows it.
+/// Servers that say that they are a cluster, and a client that knows them.
 struct FakeCluster {
-    let server: FakeServer
+    let servers: [FakeServer]
     let client: TremulaClusterClient
 
-    init(writeTimeout: Duration? = .seconds(5), answers: @escaping FakeServer.Answers) async throws {
-        let port = Box(0)
-        let server = try FakeServer { request in
-            request.op == "cluster.topology" ? FakeServer.topology(port: port.value) : answers(request)
+    var server: FakeServer { servers[0] }
+
+    init(nodes: Int = 1, writeTimeout: Duration? = .seconds(5), answers: @escaping FakeServer.Answers) async throws {
+        let ports = Box([Int]())
+        servers = try (0..<nodes).map { _ in
+            try FakeServer { request in
+                request.op == "cluster.topology" ? FakeServer.topology(ports: ports.value) : answers(request)
+            }
         }
-        port.value = server.port
-        self.server = server
+        ports.value = servers.map(\.port)
         client = try await TremulaClusterClient.connect(
-            host: "127.0.0.1", port: server.port, writeTimeout: writeTimeout
+            host: "127.0.0.1", port: servers[0].port, writeTimeout: writeTimeout
         )
-        _ = server.take()
     }
 
     func close() {
         client.closeSync()
-        server.close()
+        servers.forEach { $0.close() }
     }
 }
 

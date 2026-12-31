@@ -5,7 +5,7 @@ import Foundation
 /// A dedicated background reader demultiplexes out-of-order `Response`, `Error`, and `Push`
 /// frames by request id so concurrent requests, pipelines, and live subscriptions share
 /// a single TCP, TLS, or Unix domain socket connection.
-public final class TremulaClient: TremulaOperations, @unchecked Sendable {
+public final class TremulaClient: TremulaConnectionOperations, @unchecked Sendable {
     public static let defaultPort = 7420
     public static let maxPipelineBatch = 16_384
 
@@ -129,6 +129,20 @@ public final class TremulaClient: TremulaOperations, @unchecked Sendable {
         return client
     }
 
+    /// This client on behalf of somebody who uses the application, such as `["user": 17]`. What that means is up to the
+    /// gates (see `guides/GATES.md` of the server). It uses the same connection, and can't close it.
+    ///
+    /// Throws if `identity` is null: a request without one is from the application itself, which may do everything
+    /// that its token allows.
+    public func withIdentity(_ identity: TremulaValue) throws -> IdentifiedTremulaClient {
+        IdentifiedTremulaClient(client: self, identity: try Identity(identity))
+    }
+
+    /// Like `withIdentity(_:)`, for anything that can be encoded.
+    public func withIdentity<T: Encodable>(encodable identity: T) throws -> IdentifiedTremulaClient {
+        try withIdentity(TremulaEncoder().encode(identity))
+    }
+
     public var isClosed: Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
@@ -161,26 +175,6 @@ public final class TremulaClient: TremulaOperations, @unchecked Sendable {
         try await call(TremulaRequest(op, path: path, value: value, opts: opts), forwarded: forwarded, timeout: timeout)
     }
 
-    /// Sends a command using a pre-compiled binary path plan (`"PI"`) or prepared path handle (`"PH"`).
-    public func call(
-        _ op: String,
-        planBytes: Data,
-        value: TremulaValue? = nil,
-        opts: [String: TremulaValue]? = nil,
-        params: [TremulaValue]? = nil,
-        forwarded: Bool = false,
-        timeout: Duration? = nil
-    ) async throws -> TremulaValue {
-        var mergedOpts = opts
-        if let params {
-            var m = mergedOpts ?? [:]
-            m["params"] = .array(params)
-            mergedOpts = m
-        }
-        let req = TremulaRequest(op, value: value, opts: mergedOpts, planBytes: planBytes)
-        return try await call(req, forwarded: forwarded, timeout: timeout)
-    }
-
     public func call(
         _ request: TremulaRequest,
         forwarded: Bool = false,
@@ -191,13 +185,24 @@ public final class TremulaClient: TremulaOperations, @unchecked Sendable {
         return try unwrapFrame(frame)
     }
 
-    /// Prepares a path template on this connection and returns its 6-byte `"PH"` handle.
-    public func preparePath(_ path: String) async throws -> Data {
-        let result = try await call("path.prepare", path: path)
-        guard let bytes = result.bytesValue else {
-            throw TremulaError.protocolError("Expected bytes handle from path.prepare, got \(result)")
+    /// Introduces this connection, and authenticates it if there is a token.
+    public func hello(token: String?) async throws -> [String: TremulaValue] {
+        let opts: [String: TremulaValue]? = token.map { ["token": .string($0)] }
+        let value = try await call("hello", opts: opts)
+        guard let map = value.mapValue else {
+            throw TremulaError.protocolError("Expected Map response for hello, got \(value)")
         }
-        return bytes
+        return map
+    }
+
+    /// Authenticates this connection.
+    @discardableResult
+    public func auth(_ token: String) async throws -> [String: TremulaValue] {
+        let value = try await call("auth", value: .string(token))
+        guard let map = value.mapValue else {
+            throw TremulaError.protocolError("Expected Map response for auth, got \(value)")
+        }
+        return map
     }
 
     /// Sends a fire-and-forget request with `NO_REPLY` flag and id `0`.
@@ -207,12 +212,15 @@ public final class TremulaClient: TremulaOperations, @unchecked Sendable {
         value: TremulaValue? = nil,
         opts: [String: TremulaValue]? = nil
     ) async throws {
+        try await sendNoReply(TremulaRequest(op, path: path, value: value, opts: opts))
+    }
+
+    func sendNoReply(_ request: TremulaRequest) async throws {
         let (closed, reason) = stateLock.withLock { (_isClosed, closeReason) }
         if closed {
             throw TremulaError.io(reason ?? "Connection closed")
         }
-        let req = TremulaRequest(op, path: path, value: value, opts: opts)
-        let data = try encodeFrames(baseId: Frame.connectionId, flags: .noReply, requests: [req])
+        let data = try encodeFrames(baseId: Frame.connectionId, flags: .noReply, requests: [request])
         try await writeData(data)
     }
 
@@ -261,85 +269,7 @@ public final class TremulaClient: TremulaOperations, @unchecked Sendable {
         return results
     }
 
-    // MARK: - Binary Path Convenience Overloads
-
-    public func get(planBytes: Data, params: [TremulaValue]? = nil, consistency: String? = nil) async throws -> TremulaValue {
-        try await call("get", planBytes: planBytes, opts: Self.buildOpts(consistency: consistency), params: params)
-    }
-
-    @discardableResult
-    public func set(
-        planBytes: Data,
-        value: TremulaValue,
-        params: [TremulaValue]? = nil,
-        ttlMs: Int64? = nil,
-        ttlS: Int64? = nil,
-        idleTtlMs: Int64? = nil,
-        expiresAt: Date? = nil,
-        nx: Bool = false,
-        xx: Bool = false,
-        keepTtl: Bool = false,
-        ifVersion: Int64? = nil,
-        consistency: String? = nil
-    ) async throws -> Bool {
-        let opts = Self.buildOpts(
-            ttlMs: ttlMs,
-            ttlS: ttlS,
-            idleTtlMs: idleTtlMs,
-            expiresAt: expiresAt,
-            nx: nx,
-            xx: xx,
-            keepTtl: keepTtl,
-            ifVersion: ifVersion,
-            consistency: consistency
-        )
-        let val = try await call("set", planBytes: planBytes, value: value, opts: opts, params: params)
-        guard let b = val.boolValue else {
-            throw TremulaError.protocolError("Expected Bool response for set, got \(val)")
-        }
-        return b
-    }
-
-    @discardableResult
-    public func del(planBytes: Data, params: [TremulaValue]? = nil, consistency: String? = nil) async throws -> Int64 {
-        let val = try await call("del", planBytes: planBytes, opts: Self.buildOpts(consistency: consistency), params: params)
-        guard let i = val.intValue else {
-            throw TremulaError.protocolError("Expected Int64 response for del, got \(val)")
-        }
-        return i
-    }
-
-    public func exists(planBytes: Data, params: [TremulaValue]? = nil, consistency: String? = nil) async throws -> Bool {
-        let val = try await call("exists", planBytes: planBytes, opts: Self.buildOpts(consistency: consistency), params: params)
-        guard let b = val.boolValue else {
-            throw TremulaError.protocolError("Expected Bool response for exists, got \(val)")
-        }
-        return b
-    }
-
-    @discardableResult
-    public func incr(planBytes: Data, delta: Int64 = 1, params: [TremulaValue]? = nil, consistency: String? = nil) async throws -> Int64 {
-        let v: TremulaValue? = (delta == 1) ? nil : .int(delta)
-        let val = try await call("incr", planBytes: planBytes, value: v, opts: Self.buildOpts(consistency: consistency), params: params)
-        guard let i = val.intValue else {
-            throw TremulaError.protocolError("Expected Int64 response for incr, got \(val)")
-        }
-        return i
-    }
-
     // MARK: - Live Push Subscriptions
-
-    public func watch(_ path: String = ".", bufferSize: Int = 64) async throws -> TremulaSubscription {
-        try await subscribe(TremulaRequest("watch", path: path), bufferSize: bufferSize)
-    }
-
-    public func streamFollow(_ path: String, after: String = "$", bufferSize: Int = 64) async throws -> TremulaSubscription {
-        try await subscribe(TremulaRequest("stream.follow", path: path, opts: ["after": .string(after)]), bufferSize: bufferSize)
-    }
-
-    public func liveQuery(_ queryPath: String, bufferSize: Int = 64) async throws -> TremulaSubscription {
-        try await subscribe(TremulaRequest("live_query", path: queryPath), bufferSize: bufferSize)
-    }
 
     @discardableResult
     public func unsubscribe(_ subscription: TremulaSubscription) async throws -> Bool {
@@ -356,15 +286,11 @@ public final class TremulaClient: TremulaOperations, @unchecked Sendable {
         return result.boolValue ?? false
     }
 
-    private func subscribe(
-        _ request: TremulaRequest,
-        bufferSize: Int = 64,
-        forwarded: Bool = false
-    ) async throws -> TremulaSubscription {
-        let flags: FrameFlags = forwarded ? .forwarded : .none
+    /// Opens the subscription that `request` asks for.
+    public func subscribe(_ request: TremulaRequest, bufferSize: Int = 64) async throws -> TremulaSubscription {
         let (id, subscription) = try registerSubscription(path: request.path ?? ".", bufferSize: bufferSize)
         do {
-            let encoded = try encodeFrames(baseId: id, flags: flags, requests: [request])
+            let encoded = try encodeFrames(baseId: id, flags: .none, requests: [request])
             let frame = try await awaitRegisteredId(id, encodedRequest: encoded, timeout: nil)
             let ack = try unwrapFrame(frame)
             subscription.acknowledge(ack)
