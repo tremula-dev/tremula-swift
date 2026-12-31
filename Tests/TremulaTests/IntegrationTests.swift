@@ -3,7 +3,8 @@ import XCTest
 @testable import Tremula
 
 final class IntegrationTests: XCTestCase {
-    private static let defaultBinaryPath = "/Users/stephenbelanger/Code/crystal/tremula/tremula/bin/tremula"
+    private static let defaultBinaryPath = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent().appendingPathComponent("../../../tremula/bin/tremula").standardized.path
 
     private func tremulaBinaryURL() throws -> URL {
         let path = ProcessInfo.processInfo.environment["TREMULA_BIN"] ?? Self.defaultBinaryPath
