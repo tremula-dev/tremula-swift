@@ -204,6 +204,30 @@ public enum CBOR {
             return slice
         }
 
+        private func readUInt16BE(_ s: ArraySlice<UInt8>) -> UInt16 {
+            var v: UInt16 = 0
+            for b in s {
+                v = (v << 8) | UInt16(b)
+            }
+            return v
+        }
+
+        private func readUInt32BE(_ s: ArraySlice<UInt8>) -> UInt32 {
+            var v: UInt32 = 0
+            for b in s {
+                v = (v << 8) | UInt32(b)
+            }
+            return v
+        }
+
+        private func readUInt64BE(_ s: ArraySlice<UInt8>) -> UInt64 {
+            var v: UInt64 = 0
+            for b in s {
+                v = (v << 8) | UInt64(b)
+            }
+            return v
+        }
+
         mutating func readArg(_ additionalInfo: UInt8) throws -> UInt64 {
             if additionalInfo < 24 {
                 return UInt64(additionalInfo)
@@ -212,26 +236,11 @@ public enum CBOR {
             case 24:
                 return UInt64(try readByte())
             case 25:
-                let s = try readSlice(2)
-                return (UInt64(s[s.startIndex]) << 8) | UInt64(s[s.startIndex + 1])
+                return readUInt64BE(try readSlice(2))
             case 26:
-                let s = try readSlice(4)
-                let i = s.startIndex
-                return (UInt64(s[i]) << 24)
-                    | (UInt64(s[i + 1]) << 16)
-                    | (UInt64(s[i + 2]) << 8)
-                    | UInt64(s[i + 3])
+                return readUInt64BE(try readSlice(4))
             case 27:
-                let s = try readSlice(8)
-                let i = s.startIndex
-                return (UInt64(s[i]) << 56)
-                    | (UInt64(s[i + 1]) << 48)
-                    | (UInt64(s[i + 2]) << 40)
-                    | (UInt64(s[i + 3]) << 32)
-                    | (UInt64(s[i + 4]) << 24)
-                    | (UInt64(s[i + 5]) << 16)
-                    | (UInt64(s[i + 6]) << 8)
-                    | UInt64(s[i + 7])
+                return readUInt64BE(try readSlice(8))
             case 31:
                 throw TremulaError.protocolError("Indefinite-length CBOR items are not allowed")
             default:
@@ -374,28 +383,13 @@ public enum CBOR {
                 case CBOR.simpleNull, CBOR.simpleUndefined:
                     return .null
                 case CBOR.simpleFloat16:
-                    let s = try readSlice(2)
-                    let bits = (UInt16(s[s.startIndex]) << 8) | UInt16(s[s.startIndex + 1])
+                    let bits = readUInt16BE(try readSlice(2))
                     return .double(CBOR.decodeFloat16(bits))
                 case CBOR.simpleFloat32:
-                    let s = try readSlice(4)
-                    let i = s.startIndex
-                    let bits = (UInt32(s[i]) << 24)
-                        | (UInt32(s[i + 1]) << 16)
-                        | (UInt32(s[i + 2]) << 8)
-                        | UInt32(s[i + 3])
+                    let bits = readUInt32BE(try readSlice(4))
                     return .double(Double(Float(bitPattern: bits)))
                 case CBOR.simpleFloat64:
-                    let s = try readSlice(8)
-                    let i = s.startIndex
-                    let bits = (UInt64(s[i]) << 56)
-                        | (UInt64(s[i + 1]) << 48)
-                        | (UInt64(s[i + 2]) << 40)
-                        | (UInt64(s[i + 3]) << 32)
-                        | (UInt64(s[i + 4]) << 24)
-                        | (UInt64(s[i + 5]) << 16)
-                        | (UInt64(s[i + 6]) << 8)
-                        | UInt64(s[i + 7])
+                    let bits = readUInt64BE(try readSlice(8))
                     return .double(Double(bitPattern: bits))
                 default:
                     throw TremulaError.protocolError(String(format: "Unsupported CBOR simple value: 0x%02x", initial))

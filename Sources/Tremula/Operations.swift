@@ -109,6 +109,16 @@ public extension TremulaOperations {
         try await call("get", path: path, opts: Self.buildOpts(consistency: consistency))
     }
 
+    func get<T: Decodable>(
+        _ path: String,
+        as type: T.Type,
+        consistency: String? = nil
+    ) async throws -> T? {
+        let raw = try await get(path, consistency: consistency)
+        if raw.isNull { return nil }
+        return try TremulaDecoder().decode(type, from: raw)
+    }
+
     func getMeta(_ path: String, consistency: String? = nil) async throws -> [String: TremulaValue]? {
         let val = try await call("get_meta", path: path, opts: Self.buildOpts(consistency: consistency))
         if val.isNull { return nil }
@@ -144,6 +154,36 @@ public extension TremulaOperations {
     }
 
     @discardableResult
+    func set<T: Encodable>(
+        _ path: String,
+        encodable value: T,
+        ttlMs: Int64? = nil,
+        ttlS: Int64? = nil,
+        idleTtlMs: Int64? = nil,
+        expiresAt: Date? = nil,
+        nx: Bool = false,
+        xx: Bool = false,
+        keepTtl: Bool = false,
+        ifVersion: Int64? = nil,
+        consistency: String? = nil
+    ) async throws -> Bool {
+        let encoded = try TremulaEncoder().encode(value)
+        return try await set(
+            path,
+            value: encoded,
+            ttlMs: ttlMs,
+            ttlS: ttlS,
+            idleTtlMs: idleTtlMs,
+            expiresAt: expiresAt,
+            nx: nx,
+            xx: xx,
+            keepTtl: keepTtl,
+            ifVersion: ifVersion,
+            consistency: consistency
+        )
+    }
+
+    @discardableResult
     func merge(
         _ path: String,
         value: TremulaValue,
@@ -154,6 +194,26 @@ public extension TremulaOperations {
     ) async throws -> Bool {
         let opts = Self.buildOpts(ttlMs: ttlMs, ttlS: ttlS, expiresAt: expiresAt, consistency: consistency)
         return try expectBool(await call("merge", path: path, value: value, opts: opts), op: "merge")
+    }
+
+    @discardableResult
+    func merge<T: Encodable>(
+        _ path: String,
+        encodable value: T,
+        ttlMs: Int64? = nil,
+        ttlS: Int64? = nil,
+        expiresAt: Date? = nil,
+        consistency: String? = nil
+    ) async throws -> Bool {
+        let encoded = try TremulaEncoder().encode(value)
+        return try await merge(
+            path,
+            value: encoded,
+            ttlMs: ttlMs,
+            ttlS: ttlS,
+            expiresAt: expiresAt,
+            consistency: consistency
+        )
     }
 
     @discardableResult

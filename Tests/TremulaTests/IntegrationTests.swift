@@ -511,6 +511,66 @@ final class IntegrationTests: XCTestCase {
         let lqUnsub = try await client.unsubscribe(lqSub)
         XCTAssertTrue(lqUnsub)
 
+        // 19. Codable Object Mapping (set encodable, surgical incr/merge, typed get)
+        struct CartItem: Codable, Equatable {
+            let sku: String
+            let qty: Int
+        }
+        struct Session: Codable, Equatable {
+            let user: String
+            let views: Int
+            let createdAt: Date
+            let token: Data
+            let tags: Set<String>
+            let cart: [CartItem]
+
+            enum CodingKeys: String, CodingKey {
+                case user
+                case views
+                case createdAt = "created_at"
+                case token
+                case tags
+                case cart
+            }
+        }
+        struct SessionPatch: Codable {
+            let user: String
+        }
+
+        let created = try XCTUnwrap(CBOR.parseRFC3339("2026-04-10T10:00:00Z"))
+        let initialSession = Session(
+            user: "alice",
+            views: 0,
+            createdAt: created,
+            token: Data([0xde, 0xad, 0xbe, 0xef]),
+            tags: ["vip", "swift"],
+            cart: [CartItem(sku: "SKU-1", qty: 2), CartItem(sku: "SKU-2", qty: 1)]
+        )
+        let savedSession = try await client.set("sessions.s1", encodable: initialSession)
+        XCTAssertTrue(savedSession)
+
+        // Surgical update on nested counter field
+        let viewsAfterIncr = try await client.incr("sessions.s1.views")
+        XCTAssertEqual(viewsAfterIncr, 1)
+
+        // Decode full struct back and verify surgical mutation & native types
+        let decodedSession = try await client.get("sessions.s1", as: Session.self)
+        XCTAssertEqual(decodedSession?.user, "alice")
+        XCTAssertEqual(decodedSession?.views, 1)
+        XCTAssertEqual(decodedSession?.createdAt, created)
+        XCTAssertEqual(decodedSession?.token, Data([0xde, 0xad, 0xbe, 0xef]))
+        XCTAssertEqual(decodedSession?.tags, ["vip", "swift"])
+        XCTAssertEqual(decodedSession?.cart, [CartItem(sku: "SKU-1", qty: 2), CartItem(sku: "SKU-2", qty: 1)])
+
+        // Typed merge + missing path returns nil
+        let mergedSession = try await client.merge("sessions.s1", encodable: SessionPatch(user: "alice-updated"))
+        XCTAssertTrue(mergedSession)
+        let afterMerge = try await client.get("sessions.s1", as: Session.self)
+        XCTAssertEqual(afterMerge?.user, "alice-updated")
+        XCTAssertEqual(afterMerge?.views, 1)
+        let missingSession = try await client.get("sessions.does_not_exist", as: Session.self)
+        XCTAssertNil(missingSession)
+
         // 18. Error Handling: WRONGTYPE and INVALIDPATH
         _ = try await client.set("errs.str", value: "not-a-list")
         do {
@@ -660,6 +720,52 @@ final class IntegrationTests: XCTestCase {
             TremulaRequest("get", path: "sessions.s2.count"),
         ])
         XCTAssertEqual(pipeResults, [.bool(true), .int(15), .bool(true), .int(15), .int(20)])
+
+        // Codable Object Mapping over 3-node cluster
+        struct ClusterCartItem: Codable, Equatable {
+            let sku: String
+            let qty: Int
+        }
+        struct ClusterSession: Codable, Equatable {
+            let user: String
+            let views: Int
+            let createdAt: Date
+            let token: Data
+            let tags: Set<String>
+            let cart: [ClusterCartItem]
+
+            enum CodingKeys: String, CodingKey {
+                case user
+                case views
+                case createdAt = "created_at"
+                case token
+                case tags
+                case cart
+            }
+        }
+
+        let clusterCreated = try XCTUnwrap(CBOR.parseRFC3339("2026-04-10T11:30:00Z"))
+        let clusterSession = ClusterSession(
+            user: "carol",
+            views: 0,
+            createdAt: clusterCreated,
+            token: Data([0xca, 0xfe, 0xba, 0xbe]),
+            tags: ["cluster", "swift"],
+            cart: [ClusterCartItem(sku: "C-100", qty: 3), ClusterCartItem(sku: "C-200", qty: 1)]
+        )
+        let cSaved = try await cluster.set("sessions.s3", encodable: clusterSession, consistency: "durable")
+        XCTAssertTrue(cSaved)
+        let cViews = try await cluster.incr("sessions.s3.views", consistency: "durable")
+        XCTAssertEqual(cViews, 1)
+        let cDecoded = try await cluster.get("sessions.s3", as: ClusterSession.self)
+        XCTAssertEqual(cDecoded?.user, "carol")
+        XCTAssertEqual(cDecoded?.views, 1)
+        XCTAssertEqual(cDecoded?.createdAt, clusterCreated)
+        XCTAssertEqual(cDecoded?.token, Data([0xca, 0xfe, 0xba, 0xbe]))
+        XCTAssertEqual(cDecoded?.tags, ["cluster", "swift"])
+        XCTAssertEqual(cDecoded?.cart, [ClusterCartItem(sku: "C-100", qty: 3), ClusterCartItem(sku: "C-200", qty: 1)])
+        let cMissing = try await cluster.get("sessions.s999", as: ClusterSession.self)
+        XCTAssertNil(cMissing)
 
         // Failover test: kill the primary node holding sessions.s1 (slot 140) and verify automatic retry
         let topoBefore = try await cluster.clusterTopology()

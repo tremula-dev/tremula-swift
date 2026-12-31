@@ -6,6 +6,7 @@ Official Swift 6 client SDK for [Tremula](https://github.com/stephenbelanger/tre
 
 - **Zero external dependencies** — built purely on `Foundation`, POSIX sockets (`Darwin`/`Glibc`), and `Network.framework` TLS on Apple platforms.
 - **Swift 6 strict concurrency** — `Sendable` value types, async/await multiplexed `TremulaClient` and `TremulaClusterClient`.
+- **Native `Codable` object mapping** — `TremulaEncoder` / `TremulaDecoder` plus typed `get(_:as:)`, `set(_:encodable:)`, and `merge(_:encodable:)` directly mapping Swift models to/from native CBOR wire types (`Date` -> Tag 0 RFC 3339, `Data` -> CBOR bytes, `Set<T>` -> Tag 258 sets).
 - **Full wire protocol parity** — 8-byte big-endian framing, out-of-order response demultiplexing, `NO_REPLY`, coalesced pipelines, prepared path handles (`"PH"`), and binary path IR (`"PI"`).
 - **Rich data types & queries** — hierarchical JSON-like trees, filter queries, atomic guarded batches, leases, lists, CBOR Tag 258 sets, sorted sets, streams + consumer groups, Bloom filters, HyperLogLogs, time series + aggregation, bitmaps, and secondary indexes.
 - **Live subscriptions** — `watch`, `streamFollow`, and `liveQuery` exposed as `AsyncSequence` (`TremulaSubscription`) with timeout support and backpressure lag detection.
@@ -78,6 +79,44 @@ Task {
 }
 try await client.set("users.alice.status", value: "online")
 try await client.unsubscribe(sub)
+```
+
+### Codable Object Mapping
+
+Both `TremulaClient` and `TremulaClusterClient` support direct `Codable` encoding and decoding via `TremulaEncoder` / `TremulaDecoder` without intermediate JSON serialization. `Date` maps natively to CBOR Tag 0 RFC 3339 timestamps (`.time`), `Data` maps to CBOR byte strings (`.bytes`), and `Set<T>` maps to CBOR Tag 258 sets (and decodes from either `.set` or `.array`).
+
+```swift
+struct CartItem: Codable {
+    let sku: String
+    let qty: Int
+}
+
+struct Session: Codable {
+    let user: String
+    let views: Int
+    let createdAt: Date
+    let tags: Set<String>
+    let cart: [CartItem]
+
+    enum CodingKeys: String, CodingKey {
+        case user, views, tags, cart
+        case createdAt = "created_at"
+    }
+}
+
+try await client.set("sessions.s1", encodable: Session(
+    user: "alice",
+    views: 0,
+    createdAt: Date(),
+    tags: ["vip", "swift"],
+    cart: [CartItem(sku: "A1", qty: 2)]
+))
+
+// Surgically mutate a nested field in place, then decode the full struct back
+try await client.incr("sessions.s1.views")
+if let session = try await client.get("sessions.s1", as: Session.self) {
+    print(session.user, session.views) // alice 1
+}
 ```
 
 ### TLS & Unix Sockets

@@ -82,10 +82,10 @@ public struct Frame: Sendable, Equatable {
         }
         let flags = FrameFlags(rawValue: header[i + 1])
         let id = (UInt16(header[i + 2]) << 8) | UInt16(header[i + 3])
-        let length = (UInt32(header[i + 4]) << 24)
-            | (UInt32(header[i + 5]) << 16)
-            | (UInt32(header[i + 6]) << 8)
-            | UInt32(header[i + 7])
+        var length: UInt32 = 0
+        for b in header[(i + 4)..<(i + 8)] {
+            length = (length << 8) | UInt32(b)
+        }
 
         try validate(type: type, flags: flags, id: id, payloadLength: Int(length))
         return (type, flags, id, Int(length))
